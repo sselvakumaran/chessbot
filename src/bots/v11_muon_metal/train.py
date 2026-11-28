@@ -14,7 +14,7 @@ import torch.nn.functional as F
 RESULT_NAMES = [
   ("mate", GameResult.CHECKMATE), ("stale", GameResult.STALEMATE),
   ("oom", GameResult.DRAW_OOM), ("rep", GameResult.DRAW_REPETITION),
-  ("capped", GameResult.ONGOING),
+  ("insuf", GameResult.DRAW_INSUFFICIENT), ("capped", GameResult.ONGOING),
 ]
 TRAJECTORY_FIELDS = ('board', 'castling', 'ep', 'moves', 'num_moves', 'policy')
 
@@ -65,6 +65,7 @@ class Trainer(TrainerBase[Config]):
     self.bot.rng = self.rng
     self.batch = GameBatch(t_config.n_lanes, sim_cap=config.node_cap)
     self.buffer = ReplayBuffer(t_config.buffer_capacity)
+    self._buffer_ready = False
 
     self.search = self.bot.search_for(self.batch)
     assert t_config.n_lanes >= 2 * t_config.eval_batch, \
@@ -319,6 +320,7 @@ class Trainer(TrainerBase[Config]):
     if buffer_path.is_file():
       self.buffer = type(self.buffer).load(buffer_path)
       print(f"resumed buffer: {self.buffer.size} positions", flush=True)
+    self._buffer_ready = True
 
     while self.step < t_config.max_steps:
       metrics = self._play_games()
@@ -386,6 +388,8 @@ class Trainer(TrainerBase[Config]):
 
   def save_checkpoint(self, run):
     super().save_checkpoint(run)
+    if not self._buffer_ready:
+      return
     temp = run.path / 'buffer.tmp.npz'
     self.buffer.save(temp)
     temp.replace(run.path / 'buffer.npz')
@@ -401,6 +405,10 @@ class Trainer(TrainerBase[Config]):
 
   def load_state_dict(self, state):
     self.model.load_state_dict(state['model'])
+    # preserve this config's optimizer hyperparameters (weight_decay / betas / momentum) when resuming or branching
+    hyper = [{k: v for k, v in g.items() if k != "params"} for g in self.optimizer.param_groups]
     self.optimizer.load_state_dict(state['optimizer'])
+    for g, h in zip(self.optimizer.param_groups, hyper):
+      g.update(h)
     self.rng.bit_generator.state = state['rng_state']
     self.bot.refresh()

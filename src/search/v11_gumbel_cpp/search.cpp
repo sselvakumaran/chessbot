@@ -2,6 +2,7 @@
 
 #include "engine/batching.cpp"
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -176,6 +177,7 @@ struct Lane {
 
 struct Search {
   GameManager *manager;
+  int sim_cap = 0;
   double c_puct = 1.5, fpu = 0.4, c_visit = 50.0, c_scale = 1.0;
   bool proven_override = false, forcing = false;
   int forcing_cap = 32;
@@ -193,7 +195,7 @@ struct Search {
   int64_t cache_hits = 0, cache_misses = 0, collisions = 0;
 
   Search(GameManager *manager, int sim_cap, int cache_log2, int max_pending)
-      : manager(manager), max_pending(std::max(max_pending, 1)), cache(cache_log2) {
+      : manager(manager), sim_cap(sim_cap), max_pending(std::max(max_pending, 1)), cache(cache_log2) {
     int states = sim_cap + 1, actions = (sim_cap + 1) * MAXM;
     lanes.reserve(manager->size());
     for (int i = 0; i < manager->size(); i++)
@@ -224,7 +226,7 @@ struct Search {
     int offset = game(i).actions_offset(s), n = game(i).num_actions(s);
     lane.expanded[s] = 1;
     for (int a = 0; a < n; a++) {
-      lane.prior[offset + a] = prior[a];
+      lane.prior[offset + a] = (std::isfinite(prior[a]) && prior[a] > 0.0f) ? prior[a] : 0.0f;
       lane.child[offset + a] = -1;
     }
   }
@@ -239,7 +241,9 @@ struct Search {
   }
 
   void begin(int i, int n_sims, int m, const float *gumbel) {
+    assert(n_sims >= 1 && n_sims <= sim_cap);
     Lane &lane = lanes[i];
+    finished.erase(std::remove(finished.begin(), finished.end(), i), finished.end());
     game(i).reset_tree();
     init_state(lane, 0);
     lane.n_sims = n_sims;
@@ -262,6 +266,8 @@ struct Search {
   }
 
   void root_expanded(int i, const float *prior, float value) {
+    if (!std::isfinite(value))
+      value = 0.0f;
     Lane &lane = lanes[i];
     expand(i, 0, prior);
 
@@ -272,7 +278,8 @@ struct Search {
     lane.root_offset = game(i).actions_offset(0);
 
     for (int a = 0; a < lane.n_root; a++) {
-      lane.logits[a] = std::log(std::max(prior[a], 1e-9f));
+      float pr = std::isfinite(prior[a]) ? prior[a] : 0.0f;
+      lane.logits[a] = std::log(std::max(pr, 1e-9f));
       lane.root_n[a] = 0;
       lane.root_q[a] = 0;
       lane.virtual_root[a] = 0;
@@ -351,20 +358,18 @@ struct Search {
   int completed_q(const Lane &lane, double *out) {
     int n = lane.n_root, max_n = 0;
     int64_t sum_n = 0;
-    float p_visited = 0, pq_visited = 0;
+    double p_visited = 0, pq_visited = 0;
     for (int a = 0; a < n; a++) {
       max_n = std::max(max_n, lane.root_n[a]);
       sum_n += lane.root_n[a];
       if (lane.root_n[a] > 0) {
-        float p = lane.prior[lane.root_offset + a];
+        double p = lane.prior[lane.root_offset + a];
         p_visited += p;
         pq_visited += p * lane.root_q[a];
       }
     }
-    double v_mix = (
-      (double) lane.root_v
-      + (p_visited > 0 ? (double) sum_n / (double) std::max(p_visited, 1e-9f) * (double) pq_visited : 0.0)
-    ) / (double) (1 + sum_n);
+    double weighted_q = p_visited > 0.0 ? pq_visited / p_visited : (double) lane.root_v;
+    double v_mix = ((double) lane.root_v + (double) sum_n * weighted_q) / (double) (1 + sum_n);
     for (int a = 0; a < n; a++)
       out[a] = lane.root_n[a] > 0 ? (double) lane.root_q[a] : v_mix;
     return max_n;
@@ -553,8 +558,13 @@ struct Search {
       z[a] = std::exp(z[a] - z_max);
       total += z[a];
     }
-    for (int a = 0; a < n; a++)
-      lane.policy[a] = (float) (z[a] / total);
+    if (total > 0.0 && std::isfinite(total)) {
+      for (int a = 0; a < n; a++)
+        lane.policy[a] = (float) (z[a] / total);
+    } else if (n > 0) {
+      for (int a = 0; a < n; a++)
+        lane.policy[a] = 1.0f / n;
+    }
 
     if (root_value_policy) {
       // the value under the improved policy: moves cut by sequential halving no longer pull it toward their Q
@@ -591,6 +601,8 @@ struct Search {
 
   // a network evaluation for lane i's state s: the root, or the leaf of one pending simulation
   void apply(int i, int s, const float *prior, float value) {
+    if (!std::isfinite(value))
+      value = 0.0f;
     Lane &lane = lanes[i];
     if (lane.phase == Phase::ROOT) {
       lane.root_waiting = false;
@@ -598,8 +610,9 @@ struct Search {
       return;
     }
     int k = 0;
-    while (lane.pending[k].leaf != s)
+    while (k < lane.n_pending && lane.pending[k].leaf != s)
       k++;
+    assert(k < lane.n_pending);
     Pending &p = lane.pending[k];
     lane.waiting[s] = 0;
     if (vl_mode)
@@ -625,6 +638,8 @@ struct Search {
   // pairs to evaluate
   int run(int max_requests, int32_t *out_lanes, int32_t *out_states) {
     int n_req = 0, n_lanes = (int) lanes.size();
+    if (n_lanes <= 0 || max_requests <= 0)
+      return 0;
     int t = 0;
     for (; t < n_lanes && n_req < max_requests; t++) {
       int i = (cursor + t) % n_lanes;
@@ -744,8 +759,9 @@ extern "C" {
   // lanes that finished since the last call
   int v11_gumbel_cpp_take_finished(void *s, int32_t *out_lanes) {
     auto *search = static_cast<V11Search *>(s);
-    int n = (int) search->finished.size();
-    std::copy(search->finished.begin(), search->finished.end(), out_lanes);
+    int cap = (int) search->lanes.size();
+    int n = std::min((int) search->finished.size(), cap);
+    std::copy(search->finished.begin(), search->finished.begin() + n, out_lanes);
     search->finished.clear();
     return n;
   }

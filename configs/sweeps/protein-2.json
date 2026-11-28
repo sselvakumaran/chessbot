@@ -143,7 +143,7 @@
    "default": 0.0417
   },
   "cand_share": {
-   "path": "gumbel_m",
+   "path": "train.gumbel_m",
    "share_of": "train.n_sims",
    "min": 2,
    "max": 32,
@@ -153,14 +153,14 @@
    "default": 0.1667
   },
   "c_visit": {
-   "path": "c_visit",
+   "path": "train.c_visit",
    "lo": 12.5,
    "hi": 200.0,
    "kind": "log",
    "default": 50.0
   },
   "c_scale": {
-   "path": "c_scale",
+   "path": "train.c_scale",
    "lo": 0.1,
    "hi": 8.0,
    "kind": "log",
@@ -174,7 +174,7 @@
    "default": 1.5
   },
   "fpu": {
-   "path": "fpu",
+   "path": "train.fpu",
    "lo": 0.1,
    "hi": 2.0,
    "kind": "log",

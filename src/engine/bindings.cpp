@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mutex>
 #include "batching.cpp"
 
 // Boundary is index + tensor: C++ owns the tree (States/Actions arenas), Python
@@ -10,8 +11,8 @@
 // speaks GLOBAL action indices (actions_offset(s) + local_a).
 
 static void ensure_attack_tables() {
-  static bool initialized = false;
-  if (!initialized) { init_attack_tables(); initialized = true; }
+  static std::once_flag flag;
+  std::call_once(flag, init_attack_tables);
 }
 
 extern "C" {
