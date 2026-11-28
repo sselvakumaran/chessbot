@@ -3,7 +3,7 @@ of the move the bot's play search picks. Every run plays with the recipe's play 
 differ only by their weights.
   python -m tune.score [--out FILE] SWEEP_CONFIG RUN_DIR STEP [STEP ...]"""
 from bot_base import load_bot
-from engine.game import GameBatch
+from engine.game import GameBatch, GameResult
 from pathlib import Path
 import argparse
 import json
@@ -42,7 +42,8 @@ def main() -> None:
   for ply in range(max(map(len, games))):
     *_, moves, counts = batch.encode()
     black = batch.to_moves() == 1
-    mask = np.array([ply < len(game) for game in games])
+    # a game the engine already ended (e.g. insufficient material) is not replayed further
+    mask = np.array([ply < len(game) for game in games]) & (batch.results() == int(GameResult.ONGOING))
     actions = [
       next(k for k in range(counts[i]) if uci(moves[i], k, black[i]) == game[ply]) if live else 0
       for i, (game, live) in enumerate(zip(games, mask))
@@ -51,6 +52,7 @@ def main() -> None:
   *_, moves, counts = batch.encode()
   black = batch.to_moves() == 1
   legal = [[uci(moves[i], k, black[i]) for k in range(counts[i])] for i in range(len(games))]
+  live = batch.results() == int(GameResult.ONGOING) # finished games: every move is equal, loss 0
 
   expected = lambda cp: 1 / (1 + np.exp(-0.00368208 * cp)) # expected score from centipawns (Lichess)
   out = {}
@@ -58,10 +60,13 @@ def main() -> None:
     bot = load_bot(run_dir.name, step, configs_dir=run_dir.parent, runs_dir=run_dir.parent, overrides=play)
     batch.reset_trees()
     bot.refresh()
-    chosen, _ = bot.select_moves(batch, mask=np.ones(len(games), bool))
+    chosen, _ = bot.select_moves(batch, mask=live)
     losses = []
     unlabeled = 0
     for i, r in enumerate(labels):
+      if not live[i]:
+        losses.append(0.0)
+        continue
       u = legal[i][int(chosen[i])]
       best_cp = max(r["cp"].values())
       if u in r["cp"]:
