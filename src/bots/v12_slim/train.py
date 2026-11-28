@@ -14,7 +14,7 @@ import torch.nn.functional as F
 RESULT_NAMES = [
   ("mate", GameResult.CHECKMATE), ("stale", GameResult.STALEMATE),
   ("oom", GameResult.DRAW_OOM), ("rep", GameResult.DRAW_REPETITION),
-  ("capped", GameResult.ONGOING),
+  ("insuf", GameResult.DRAW_INSUFFICIENT), ("capped", GameResult.ONGOING),
 ]
 TRAJECTORY_FIELDS = ('board', 'castling', 'ep', 'moves', 'num_moves', 'policy')
 
@@ -57,15 +57,20 @@ class Trainer(TrainerBase[Config]):
       "policy": 1.0, "value": t_config.value_weight,
       **{name: w for name, w in asdict(config.model.aux).items() if w > 0},
     }
-    s_config = replace(config, 
-      n_lanes=t_config.n_lanes, 
+    s_config = replace(config,
+      n_lanes=t_config.n_lanes,
       n_sims=t_config.n_sims,
-      c_puct=t_config.c_puct
+      c_puct=t_config.c_puct,
+      gumbel_m=config.gumbel_m if t_config.gumbel_m is None else t_config.gumbel_m,
+      fpu=config.fpu if t_config.fpu is None else t_config.fpu,
+      c_visit=config.c_visit if t_config.c_visit is None else t_config.c_visit,
+      c_scale=config.c_scale if t_config.c_scale is None else t_config.c_scale,
     )
     self.bot = Chessbot(s_config, self.model)
     self.bot.rng = self.rng
     self.batch = GameBatch(t_config.n_lanes, sim_cap=config.node_cap)
     self.buffer = ReplayBuffer(t_config.buffer_capacity)
+    self._buffer_ready = False
 
     self.search = self.bot.search_for(self.batch)
     assert t_config.n_lanes >= 2 * t_config.eval_batch, \
@@ -85,11 +90,11 @@ class Trainer(TrainerBase[Config]):
 
 
   def _set_lr(self):
-    # warmup over the first warmup_steps RL steps of a run from scratch, then constant; with decay_length, a linear decay
-    # over the last decay_length steps before max_steps (for a final branch, so the main run itself never decays).
-    # note: the decay window follows max_steps, so raising max_steps on a decaying run moves it (the lr goes back up)
+    # warmup over warmup_steps RL steps starting at warmup_start (0 = from scratch), then constant; with decay_length,
+    # a linear decay over the last decay_length steps before max_steps.
     t_config = self.config.train
-    factor = min(1.0, (self.step + 1) / max(t_config.warmup_steps, 1))
+    warmup_elapsed = max(self.step - t_config.warmup_start + 1, 1)
+    factor = min(1.0, warmup_elapsed / max(t_config.warmup_steps, 1)) if self.step >= t_config.warmup_start else 1.0
     decay_start = t_config.max_steps - t_config.decay_length
     if t_config.decay_length and self.step >= decay_start:
       progress = (self.step - decay_start) / t_config.decay_length
@@ -113,15 +118,15 @@ class Trainer(TrainerBase[Config]):
       board, castling, ep, _, _, moves, num_moves = self.batch.encode(lanes[full])
       for k, lane in enumerate(lanes[full]):
         self._roots[lane] = (
-          board[k].copy(), 
-          castling[k], ep[k], 
+          board[k].copy(),
+          castling[k], ep[k],
           moves[k].copy(), num_moves[k]
         )
     self._full[lanes] = full
     self.search.begin(
       lanes,
       np.where(full, t_config.n_sims, t_config.fast_sims),
-      np.where(full, self.config.gumbel_m, t_config.fast_m),
+      np.where(full, self.bot.config.gumbel_m, t_config.fast_m),
       gumbel
     )
 
@@ -266,8 +271,8 @@ class Trainer(TrainerBase[Config]):
     items = {name: np.asarray(column)
       for name, column in zip(TRAJECTORY_FIELDS, columns[:6])
     }
-    self.buffer.add(**items, 
-      z=z[keep], 
+    self.buffer.add(**items,
+      z=z[keep],
       distance=distance[keep],
       root_value=np.asarray(columns[6], np.float32)
     )
@@ -321,6 +326,7 @@ class Trainer(TrainerBase[Config]):
     if buffer_path.is_file():
       self.buffer = type(self.buffer).load(buffer_path)
       print(f"resumed buffer: {self.buffer.size} positions", flush=True)
+    self._buffer_ready = True
 
     while self.step < t_config.max_steps:
       metrics = self._play_games()
@@ -381,7 +387,7 @@ class Trainer(TrainerBase[Config]):
         f"cache {hit_rate:5.1%} | full {metrics['full_searches']}/{metrics['plies']} | {result_text}",
         flush=True,
       )
-      
+
       # checkpoint_interval 0 = no periodic checkpoints (a pause / stop and the end of the run still save one)
       if t_config.checkpoint_interval and self.step % t_config.checkpoint_interval == 0:
         self.save_checkpoint(run)
@@ -389,6 +395,8 @@ class Trainer(TrainerBase[Config]):
 
   def save_checkpoint(self, run):
     super().save_checkpoint(run)
+    if not self._buffer_ready:
+      return
     temp = run.path / 'buffer.tmp.npz'
     self.buffer.save(temp)
     temp.replace(run.path / 'buffer.npz')

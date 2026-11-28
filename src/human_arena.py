@@ -153,6 +153,7 @@ class GameSocket(tornado.websocket.WebSocketHandler):
         "stalemate": int(GameResult.STALEMATE),
         "draw50": int(GameResult.DRAW_OOM),
         "drawRep": int(GameResult.DRAW_REPETITION),
+        "drawInsuf": int(GameResult.DRAW_INSUFFICIENT),
       },
       "enPassant": int(MoveType.EN_PASSANT),
       "promoOrder": [[int(mt), kind] for mt, kind in PROMO_ORDER],

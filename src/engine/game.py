@@ -49,6 +49,7 @@ class GameResult(IntEnum):
   STALEMATE = 2
   DRAW_OOM = 3
   DRAW_REPETITION = 4
+  DRAW_INSUFFICIENT = 5
 
 class MoveType(IntEnum):
   NORMAL = 0

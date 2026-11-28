@@ -39,8 +39,8 @@ class GumbelSearch:
     self.B = len(batch)
     self._search = lib.v10_gumbel_cpp_new(batch._gamebatch, batch.sim_cap, cache_log2)
     lib.v10_gumbel_cpp_set_params(
-      self._search, 
-      c_puct, fpu, c_visit, c_scale, 
+      self._search,
+      c_puct, fpu, c_visit, c_scale,
       int(proven_override), int(forcing), forcing_cap
     )
 
@@ -56,9 +56,15 @@ class GumbelSearch:
   def begin(self, lanes, n_sims, m, gumbel):
     lanes = _i32(lanes)
     n = len(lanes)
+    if n and (int(lanes.min()) < 0 or int(lanes.max()) >= self.B):
+      raise ValueError(f"lanes out of range [0, {self.B})")
+    n_sims = _i32(np.broadcast_to(n_sims, n))
+    if n and (int(n_sims.min()) < 1 or int(n_sims.max()) > self.batch.sim_cap):
+      raise ValueError(f"n_sims must be in [1, {self.batch.sim_cap}], got [{int(n_sims.min())}, {int(n_sims.max())}]")
+    if gumbel.shape[1] > MAX_MOVES_CAPACITY:
+      raise ValueError(f"gumbel width {gumbel.shape[1]} exceeds MAX_MOVES_CAPACITY ({MAX_MOVES_CAPACITY})")
     rows = np.zeros((n, MAX_MOVES_CAPACITY), np.float32)
     rows[:, :gumbel.shape[1]] = gumbel
-    n_sims = _i32(np.broadcast_to(n_sims, n))
     m = _i32(np.broadcast_to(m, n))
     lib.v10_gumbel_cpp_begin(
       self._search, _ptr(lanes), n, _ptr(n_sims), _ptr(m), _ptr(rows)
@@ -72,6 +78,8 @@ class GumbelSearch:
 
   def cache_evals(self, lanes, states, priors, values):
     lanes, states = _i32(lanes), _i32(states)
+    if priors.shape[1] > MAX_MOVES_CAPACITY:
+      raise ValueError(f"priors width {priors.shape[1]} exceeds MAX_MOVES_CAPACITY ({MAX_MOVES_CAPACITY})")
     rows = np.zeros((len(lanes), MAX_MOVES_CAPACITY), np.float32)
     rows[:, :priors.shape[1]] = priors
     values = np.ascontiguousarray(values, np.float32)
@@ -109,9 +117,9 @@ class GumbelSearch:
     lib.v10_gumbel_cpp_stats(self._search, _ptr(out))
     return {"cache_hits": int(out[0]), "cache_misses": int(out[1])}
 
-  def search(self, 
-    evaluate, 
-    rng: np.random.Generator, 
+  def search(self,
+    evaluate,
+    rng: np.random.Generator,
     n_sims=96, m=16, gumbel_scale=1.0, mask=None
   ):
     B = self.B

@@ -32,10 +32,11 @@ class TrainerBase(ABC, Generic[S]):
       state = run.load_checkpoint()
       self.step = int(state.pop("step"))
       self.load_state_dict(state)
-    
+
     try:
       self._train(run)
-    except BaseException:
+    except KeyboardInterrupt:
+      # graceful pause (ctrl-c / SIGHUP / SIGTERM): save progress; do not overwrite checkpoints/buffer on crashes
       self.save_checkpoint(run)
       raise
 

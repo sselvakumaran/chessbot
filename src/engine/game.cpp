@@ -20,7 +20,8 @@ enum class GameResult: uint8_t {
   CHECKMATE = 1,
   STALEMATE = 2,
   DRAW_OOM = 3,
-  DRAW_REPETITION = 4
+  DRAW_REPETITION = 4,
+  DRAW_INSUFFICIENT = 5
 };
 
 template <class T>
@@ -91,6 +92,7 @@ public:
   }
 
   GameResult play(int root_action) {
+    assert(states_[0].result == GameResult::ONGOING && root_action >= 0 && root_action < states_[0].num_actions);
     Move move = actions_[states_[0].actions_offset + root_action].move;
     bool halfmove_reset = reset_halfmove_clock(root_board_, move);
     make_move(root_board_, move);
@@ -240,9 +242,25 @@ private:
       s.result = GameResult::DRAW_OOM;
     else if (repetition_count >= 3)
       s.result = GameResult::DRAW_REPETITION;
+    else if (is_insufficient_material(board))
+      s.result = GameResult::DRAW_INSUFFICIENT;
     else
       s.result = GameResult::ONGOING;
     return s_idx;
+  }
+
+  static bool is_insufficient_material(const Board& board) {
+    Bitboard heavy = board.pieces[0][PieceType::PAWN] | board.pieces[1][PieceType::PAWN]
+      | board.pieces[0][PieceType::ROOK] | board.pieces[1][PieceType::ROOK]
+      | board.pieces[0][PieceType::QUEEN] | board.pieces[1][PieceType::QUEEN];
+    if (heavy) return false;
+    Bitboard knights = board.pieces[0][PieceType::KNIGHT] | board.pieces[1][PieceType::KNIGHT];
+    Bitboard bishops = board.pieces[0][PieceType::BISHOP] | board.pieces[1][PieceType::BISHOP];
+    if (!knights) {
+      constexpr Bitboard LIGHT = 0x55AA55AA55AA55AAULL;
+      return !bishops || !(bishops & LIGHT) || !(bishops & ~LIGHT);
+    }
+    return !bishops && __builtin_popcountll(knights) == 1;
   }
 
   static bool reset_halfmove_clock(const Board& board, Move move) {
