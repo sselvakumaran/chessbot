@@ -67,30 +67,48 @@ class GumbelSearch:
   def batch(self) -> GameBatch:
     return self._batch()
 
+  def _require_batch(self) -> GameBatch:
+    # C++ Search holds a raw GameManager* owned by GameBatch; guard against use-after-free once batch is GC'd
+    batch = self._batch()
+    if batch is None or getattr(batch, "_gamebatch", None) is None:
+      raise RuntimeError("GumbelSearch's GameBatch has been garbage-collected")
+    return batch
+
   def __del__(self):
     if getattr(self, "_search", None):
       lib.v11_gumbel_cpp_free(self._search)
       self._search = None
 
   def begin(self, lanes, n_sims, m, gumbel):
+    batch = self._require_batch()
     lanes = _i32(lanes)
     n = len(lanes)
+    if n and (int(lanes.min()) < 0 or int(lanes.max()) >= self.B):
+      raise ValueError(f"lanes out of range [0, {self.B})")
+    n_sims = _i32(np.broadcast_to(n_sims, n))
+    if n and (int(n_sims.min()) < 1 or int(n_sims.max()) > batch.sim_cap):
+      raise ValueError(f"n_sims must be in [1, {batch.sim_cap}], got [{int(n_sims.min())}, {int(n_sims.max())}]")
+    if gumbel.shape[1] > MAX_MOVES_CAPACITY:
+      raise ValueError(f"gumbel width {gumbel.shape[1]} exceeds MAX_MOVES_CAPACITY ({MAX_MOVES_CAPACITY})")
     rows = np.zeros((n, MAX_MOVES_CAPACITY), np.float32)
     rows[:, :gumbel.shape[1]] = gumbel
-    n_sims = _i32(np.broadcast_to(n_sims, n))
     m = _i32(np.broadcast_to(m, n))
     lib.v11_gumbel_cpp_begin(
       self._search, _ptr(lanes), n, _ptr(n_sims), _ptr(m), _ptr(rows)
     )
 
   def run(self, max_requests: int):
+    self._require_batch()
     n = lib.v11_gumbel_cpp_run(
       self._search, min(max_requests, len(self._req_lanes)), _ptr(self._req_lanes), _ptr(self._req_states)
     )
     return self._req_lanes[:n].copy(), self._req_states[:n].copy()
 
   def cache_evals(self, lanes, states, priors, values):
+    self._require_batch()
     lanes, states = _i32(lanes), _i32(states)
+    if priors.shape[1] > MAX_MOVES_CAPACITY:
+      raise ValueError(f"priors width {priors.shape[1]} exceeds MAX_MOVES_CAPACITY ({MAX_MOVES_CAPACITY})")
     rows = np.zeros((len(lanes), MAX_MOVES_CAPACITY), np.float32)
     rows[:, :priors.shape[1]] = priors
     values = np.ascontiguousarray(values, np.float32)
@@ -99,10 +117,12 @@ class GumbelSearch:
     )
 
   def take_finished(self):
+    self._require_batch()
     n = lib.v11_gumbel_cpp_take_finished(self._search, _ptr(self._finished))
     return self._finished[:n].copy()
 
   def results(self, lanes):
+    self._require_batch()
     lanes = _i32(lanes)
     n = len(lanes)
     chosen = np.zeros(n, np.int32)
@@ -115,26 +135,30 @@ class GumbelSearch:
     return chosen, policy, root_value, nodes
 
   def root_flags(self, lanes):
+    self._require_batch()
     lanes = _i32(lanes)
     out = np.zeros((len(lanes), MAX_MOVES_CAPACITY), np.uint8)
     lib.v11_gumbel_cpp_root_flags(self._search, _ptr(lanes), len(lanes), _ptr(out))
     return out
 
   def clear_cache(self):
+    self._require_batch()
     lib.v11_gumbel_cpp_clear_cache(self._search)
 
   def stats(self):
+    self._require_batch()
     out = np.zeros(3, np.int64)
     lib.v11_gumbel_cpp_stats(self._search, _ptr(out))
     return {"cache_hits": int(out[0]), "cache_misses": int(out[1]), "collisions": int(out[2])}
 
-  def search(self, 
-    evaluate, 
-    rng: np.random.Generator, 
+  def search(self,
+    evaluate,
+    rng: np.random.Generator,
     n_sims=96, m=16, gumbel_scale=1.0, mask=None
   ):
+    batch = self._require_batch()
     B = self.B
-    active = self.batch.results() == 0
+    active = batch.results() == 0
     if mask is not None:
       active &= np.asarray(mask, bool)
     lanes = np.flatnonzero(active).astype(np.int32)
@@ -146,7 +170,7 @@ class GumbelSearch:
       return chosen, policy, root_value, nodes
 
     # same random stream as GumbelMCTS.run: one (L, K) draw, K = most legal moves among the active roots
-    K = int(self.batch.num_moves_all()[lanes].max())
+    K = int(batch.num_moves_all()[lanes].max())
     gumbel = (rng.gumbel(size=(len(lanes), K)) * gumbel_scale).astype(np.float32)
     self.begin(lanes, n_sims, m, gumbel)
     while True:

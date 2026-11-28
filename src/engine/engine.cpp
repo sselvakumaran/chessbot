@@ -35,8 +35,8 @@ struct Move {
 enum : uint8_t { CR_WK = 1, CR_WQ = 2, CR_BK = 4, CR_BQ = 8 };
 
 struct MoveList {
-  Move moves[256];
-  uint8_t n = 0;
+  Move moves[512];
+  uint16_t n = 0;
   void add(Move m) { moves[n++] = m; }
 };
 
