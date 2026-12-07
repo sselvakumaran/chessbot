@@ -1,0 +1,96 @@
+# Template config for lichess-bot (token and paths are injected into config.runtime.yml by run.sh).
+token: "__LICHESS_TOKEN__"
+url: "https://lichess.org/"
+
+engine:
+  dir: "__ENGINE_DIR__"
+  name: "engine.sh"
+  debug: false
+  protocol: "uci"
+  ponder: true
+  silence_stderr: false
+
+  polyglot:
+    enabled: false
+
+  draw_or_resign:
+    resign_enabled: true
+    resign_score: -950
+    resign_moves: 4
+    offer_draw_enabled: false
+
+  online_moves:
+    chessdb_book:
+      enabled: false
+    lichess_cloud_analysis:
+      enabled: false
+    lichess_opening_explorer:
+      enabled: false
+    online_egtb:
+      enabled: false
+
+  lichess_bot_tbs:
+    syzygy:
+      enabled: false
+    gaviota:
+      enabled: false
+
+  uci_options:
+    MoveOverhead: 500
+    MaxMoveTime: 45000
+
+abort_time: 30
+fake_think_time: false
+rate_limiting_delay: 0
+move_overhead: 1500
+max_takebacks_accepted: 0
+quit_after_all_games_finish: false
+pgn_directory: "__PGN_DIR__"
+pgn_file_grouping: "all"
+
+challenge:
+  concurrency: 1
+  games_reserved_for_humans: 0
+  sort_by: "best"
+  preference: "none"
+  accept_bot: true
+  only_bot: false
+  max_increment: 15
+  min_increment: 0
+  max_base: 900
+  min_base: 180
+  variants:
+    - standard
+  time_controls:
+    - blitz
+    - rapid
+  modes:
+    - casual
+    - rated
+  bullet_requires_increment: true
+  max_simultaneous_games_per_user: 2
+
+greeting:
+  hello: "Hi! I'm a 2.2M-param RL chess neural net trained from scratch on ~1 day of compute. Good luck!"
+  goodbye: "Good game!"
+  hello_spectators: "Hi! Watching a 2.2M-param RL chess bot trained from scratch."
+  goodbye_spectators: "Thanks for watching!"
+
+matchmaking:
+  allow_matchmaking: true
+  allow_during_games: false
+  challenge_variant: "standard"
+  challenge_timeout: 1
+  challenge_initial_time:
+    - 180
+    - 300
+    - 600
+  challenge_increment:
+    - 0
+    - 2
+    - 3
+  opponent_rating_difference: 300
+  rating_preference: "none"
+  challenge_mode: "rated"
+  challenge_filter: "coarse"
+  include_challenge_block_list: false

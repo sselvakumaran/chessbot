@@ -127,7 +127,7 @@ enum class Phase : uint8_t { IDLE, ROOT, RUNNING, DONE };
 struct Pending {
   int root_action = -1, leaf = -1;
   std::vector<int> path;
-  std::vector<float> virtual_value;   // what the virtual visit added to each node of the path (vl_mode 1 / 2)
+  std::vector<double> virtual_value;  // what the virtual visit added to each node of the path (vl_mode 1 / 2)
 };
 
 struct Lane {
@@ -139,13 +139,14 @@ struct Lane {
   const int *schedule = nullptr;
   const uint8_t *cut = nullptr;
 
-  std::vector<int> visits;
-  std::vector<float> value_sum;
+  std::vector<int> visits, in_flight_node;
+  std::vector<double> value_sum;
   std::vector<uint8_t> expanded, waiting;
   std::vector<int> child;
   std::vector<float> prior;
 
-  std::vector<float> gumbel, logits, root_q, virtual_root;   // virtual_root: virtual value on each root child
+  std::vector<float> gumbel, logits, root_q;
+  std::vector<double> virtual_root;   // virtual_root: virtual value on each root child
   std::vector<int> root_n, in_flight;
   std::vector<uint8_t> candidate;
 
@@ -157,8 +158,9 @@ struct Lane {
   float root_value = 0;
   std::vector<float> policy;
 
-  Lane(int states, int actions, int max_pending)
+  Lane(size_t states, size_t actions, int max_pending)
     : visits(states),
+    in_flight_node(states, 0),
     value_sum(states),
     expanded(states),
     waiting(states),
@@ -196,7 +198,8 @@ struct Search {
 
   Search(GameManager *manager, int sim_cap, int cache_log2, int max_pending)
       : manager(manager), sim_cap(sim_cap), max_pending(std::max(max_pending, 1)), cache(cache_log2) {
-    int states = sim_cap + 1, actions = (sim_cap + 1) * MAXM;
+    size_t states = std::min<size_t>((size_t) sim_cap + 1, 65536);
+    size_t actions = std::min<size_t>(((size_t) sim_cap + 1) * MAXM, (size_t) 65536 * 64);
     lanes.reserve(manager->size());
     for (int i = 0; i < manager->size(); i++)
       lanes.emplace_back(states, actions, this->max_pending);
@@ -209,13 +212,37 @@ struct Search {
   const Schedule &schedule_row(int n_considered, int n_sims) {
     auto key = std::make_pair(n_considered, n_sims);
     auto it = schedules.find(key);
-    if (it == schedules.end())
+    if (it == schedules.end()) {
+      if (lanes.size() == 1 && schedules.size() >= 8)
+        schedules.clear();
       it = schedules.emplace(key, halving_schedule(std::max(n_considered, 1), n_sims)).first;
+    }
     return it->second;
+  }
+
+  void ensure_state(Lane &lane, int s) {
+    size_t need = (size_t) s + 1;
+    if (need > lane.visits.size()) {
+      size_t next = std::max(need, std::max<size_t>(lane.visits.size() * 2, 1024));
+      lane.visits.resize(next, 0);
+      lane.in_flight_node.resize(next, 0);
+      lane.value_sum.resize(next, 0.0);
+      lane.expanded.resize(next, 0);
+      lane.waiting.resize(next, 0);
+    }
+  }
+
+  void ensure_actions(Lane &lane, size_t need) {
+    if (need > lane.child.size()) {
+      size_t next = std::max(need, std::max<size_t>(lane.child.size() * 2, 65536));
+      lane.child.resize(next, -1);
+      lane.prior.resize(next, 0.0f);
+    }
   }
 
   void init_state(Lane &lane, int s) {
     lane.visits[s] = 0;
+    lane.in_flight_node[s] = 0;
     lane.value_sum[s] = 0;
     lane.expanded[s] = 0;
     lane.waiting[s] = 0;
@@ -223,7 +250,9 @@ struct Search {
 
   void expand(int i, int s, const float *prior) {
     Lane &lane = lanes[i];
+    ensure_state(lane, s);
     int offset = game(i).actions_offset(s), n = game(i).num_actions(s);
+    ensure_actions(lane, (size_t) offset + (size_t) n);
     lane.expanded[s] = 1;
     for (int a = 0; a < n; a++) {
       lane.prior[offset + a] = (std::isfinite(prior[a]) && prior[a] > 0.0f) ? prior[a] : 0.0f;
@@ -234,6 +263,7 @@ struct Search {
   int create_child(int i, int action) {
     Lane &lane = lanes[i];
     int child_idx = game(i).get_child_idx(action);
+    ensure_state(lane, child_idx);
     lane.child[action] = child_idx;
     init_state(lane, child_idx);
     lane.nodes++;
@@ -442,20 +472,24 @@ struct Search {
 
     double node_q = (double) (-lane.value_sum[node]) / (double) parent_visits;
     float fpu_q = (float) (node_q - (double) (fpu32 * std::sqrt(visited_prior)));
-    double sqrt_parent = std::sqrt((double) parent_visits);
+    int eff_parent = vl_mode == 3 ? std::max(1, lane.visits[node] + lane.in_flight_node[node]) : parent_visits;
+    double sqrt_parent = std::sqrt((double) eff_parent);
 
     double best_score = NEG_INF;
     int best_a = 0;
     for (int a = 0; a < n; a++) {
       int child_idx = lane.child[offset + a];
       int child_visits = child_idx >= 0 ? lane.visits[child_idx] : 0;
-      float q = child_visits > 0 ? (float) (
-        (double) lane.value_sum[child_idx] / (double) child_visits
-      ) : fpu_q;
+      int inf = (vl_mode == 3 && child_idx >= 0) ? lane.in_flight_node[child_idx] : 0;
+      double q = child_visits > 0 ? (
+        lane.value_sum[child_idx] / (double) child_visits
+      ) : (double) fpu_q;
+      if (inf > 0)
+        q -= (double) virtual_loss * (double) inf;
       double u = (double) (
         c_puct32 * lane.prior[offset + a]
-      ) * sqrt_parent / (double) (1 + child_visits);
-      double score = (double) q + u;
+      ) * sqrt_parent / (double) (1 + child_visits + inf);
+      double score = q + u;
       if (score > best_score) {
         best_score = score;
         best_a = a;
@@ -485,11 +519,16 @@ struct Search {
   // a virtual visit along the path (root excluded: its move is forced): value -virtual_loss (vl_mode 1) or the node's
   // current mean - virtual_loss (2), remembered in p.virtual_value so remove_virtual takes back exactly that
   void add_virtual(Lane &lane, Pending &p) {
+    if (vl_mode == 3) {
+      for (size_t d = 1; d < p.path.size(); d++)
+        lane.in_flight_node[p.path[d]]++;
+      return;
+    }
     p.virtual_value.resize(p.path.size());
     for (size_t d = 1; d < p.path.size(); d++) {
       int s = p.path[d];
-      float mean = lane.visits[s] > 0 ? lane.value_sum[s] / lane.visits[s] : 0.0f;
-      float v = vl_mode == 1 ? -virtual_loss : mean - virtual_loss;
+      double mean = lane.visits[s] > 0 ? lane.value_sum[s] / (double) lane.visits[s] : 0.0;
+      double v = vl_mode == 1 ? -(double) virtual_loss : mean - (double) virtual_loss;
       p.virtual_value[d] = v;
       lane.visits[s]++;
       lane.value_sum[s] += v;
@@ -498,6 +537,11 @@ struct Search {
   }
 
   void remove_virtual(Lane &lane, const Pending &p) {
+    if (vl_mode == 3) {
+      for (size_t d = 1; d < p.path.size(); d++)
+        lane.in_flight_node[p.path[d]]--;
+      return;
+    }
     for (size_t d = 1; d < p.path.size(); d++) {
       lane.visits[p.path[d]]--;
       lane.value_sum[p.path[d]] -= p.virtual_value[d];
@@ -523,12 +567,12 @@ struct Search {
     backup(lane, path, value);
     int child_idx = lane.child[lane.root_offset + root_action];
     // the root child still carries the virtual visits of this candidate's other leaves in flight
-    int k = vl_mode ? lane.in_flight[root_action] : 0;
+    int k = (vl_mode == 1 || vl_mode == 2) ? lane.in_flight[root_action] : 0;
     if (k == 0)
       lane.virtual_root[root_action] = 0;    // no float residue once nothing is in flight
     lane.root_n[root_action] = lane.visits[child_idx] - k;
     lane.root_q[root_action] = (float) (
-      (double) (lane.value_sum[child_idx] - (k ? lane.virtual_root[root_action] : 0.0f))
+      (lane.value_sum[child_idx] - (k ? lane.virtual_root[root_action] : 0.0))
       / (double) lane.root_n[root_action]
     );
     lane.sim++;
@@ -536,7 +580,29 @@ struct Search {
       finalize(i);
   }
 
-  void finalize(int i) {
+  bool force_finalize(int i) {
+    if (i < 0 || i >= (int) lanes.size())
+      return false;
+    Lane &lane = lanes[i];
+    if (lane.phase == Phase::DONE)
+      return lane.chosen >= 0;
+    if (lane.phase != Phase::RUNNING || lane.n_root <= 0)
+      return false;
+    for (int k = 0; k < lane.n_pending; k++) {
+      Pending &p = lane.pending[k];
+      lane.waiting[p.leaf] = 0;
+      if (vl_mode)
+        remove_virtual(lane, p);
+      lane.in_flight[p.root_action]--;
+    }
+    lane.n_pending = 0;
+    for (int a = 0; a < lane.n_root; a++)
+      lane.virtual_root[a] = 0;
+    finalize(i, /*early=*/true);
+    return lane.chosen >= 0;
+  }
+
+  void finalize(int i, bool early = false) {
     Lane &lane = lanes[i];
     ChessInterface &g = game(i);
     int n = lane.n_root;
@@ -575,9 +641,27 @@ struct Search {
       lane.root_value = (float) v;
     }
 
-    // move: the best of the most-visited candidates
+    // move: the best of the most-visited candidates (or active-phase survivors when stopped early)
     int max_n = *std::max_element(lane.root_n.begin(), lane.root_n.begin() + n);
-    lane.chosen = best_root_action(lane, sigmas, max_n);
+    if (!early) {
+      lane.chosen = best_root_action(lane, sigmas, max_n);
+    } else {
+      int min_v = max_n;
+      if (lane.schedule && lane.sim < lane.n_sims)
+        min_v = std::min(lane.schedule[lane.sim], max_n);
+      double best_score = NEG_INF;
+      int best_a = 0;
+      for (int a = 0; a < n; a++) {
+        if (lane.root_n[a] < min_v || (forcing && !lane.candidate[a]))
+          continue;
+        double score = (double) (lane.gumbel[a] + lane.logits[a]) + sigmas[a];
+        if (score > best_score) {
+          best_score = score;
+          best_a = a;
+        }
+      }
+      lane.chosen = best_a;
+    }
 
     if (proven_override) {
       // a visited child is checkmate: play it, target uniform over all visited mates, value 1
@@ -776,6 +860,116 @@ extern "C" {
       nodes[k] = lane.nodes;
       std::copy(lane.policy.begin(), lane.policy.end(), policy + (size_t) k * V11_MAXM);
     }
+  }
+
+  // live root summary for early stopping / instability detection
+  // out_i32[6]: [a1, a2, n1, n2, has_mate, sim]; out_f64[3]: [q1, q2, p1]
+  int v11_gumbel_cpp_root_top2(void *s, int lane_idx, int32_t *out_i32, double *out_f64) {
+    auto *search = static_cast<V11Search *>(s);
+    if (lane_idx < 0 || lane_idx >= (int) search->lanes.size())
+      return 0;
+    const auto &lane = search->lanes[lane_idx];
+    if (lane.phase != v11_gumbel_cpp::Phase::RUNNING || lane.n_root <= 0)
+      return 0;
+    ChessInterface &g = search->game(lane_idx);
+    int n = lane.n_root;
+    int has_mate = 0;
+    if (search->proven_override) {
+      for (int a = 0; a < n; a++) {
+        int c = lane.child[lane.root_offset + a];
+        if (c >= 0 && g.state_result(c) == v11_gumbel_cpp::CHECKMATE) {
+          has_mate = 1;
+          break;
+        }
+      }
+    }
+    double sigmas[V11_MAXM];
+    search->sigma(lane, sigmas);
+    int max_n = *std::max_element(lane.root_n.begin(), lane.root_n.begin() + n);
+    int min_v = max_n;
+    if (lane.schedule && lane.sim < lane.n_sims)
+      min_v = std::min(lane.schedule[lane.sim], max_n);
+    int a1 = -1, a2 = -1;
+    double s1 = v11_gumbel_cpp::NEG_INF, s2 = v11_gumbel_cpp::NEG_INF;
+    for (int a = 0; a < n; a++) {
+      if (search->forcing && !lane.candidate[a])
+        continue;
+      if (lane.root_n[a] < min_v)
+        continue;
+      double sc = (double) (lane.gumbel[a] + lane.logits[a]) + sigmas[a];
+      if (sc > s1) {
+        a2 = a1; s2 = s1;
+        a1 = a; s1 = sc;
+      } else if (sc > s2) {
+        a2 = a; s2 = sc;
+      }
+    }
+    // If only 1 candidate met min_v, find runner-up across all visited candidates
+    if (a2 < 0) {
+      for (int a = 0; a < n; a++) {
+        if (a == a1 || lane.root_n[a] <= 0 || (search->forcing && !lane.candidate[a]))
+          continue;
+        double sc = (double) (lane.gumbel[a] + lane.logits[a]) + sigmas[a];
+        if (sc > s2) {
+          a2 = a; s2 = sc;
+        }
+      }
+    }
+    out_i32[0] = a1;
+    out_i32[1] = a2;
+    out_i32[2] = a1 >= 0 ? lane.root_n[a1] : 0;
+    out_i32[3] = a2 >= 0 ? lane.root_n[a2] : 0;
+    out_i32[4] = has_mate;
+    out_i32[5] = lane.sim;
+    out_f64[0] = a1 >= 0 ? (double) lane.root_q[a1] : 0.0;
+    out_f64[1] = a2 >= 0 ? (double) lane.root_q[a2] : -1.0;
+    out_f64[2] = a1 >= 0 ? (double) lane.prior[lane.root_offset + a1] : 0.0;
+    return 1;
+  }
+
+  // finalize an in-progress lane early (e.g. UCI time cutoff / stop); returns 1 if a move was chosen
+  int v11_gumbel_cpp_finalize(void *s, int lane_idx) {
+    return static_cast<V11Search *>(s)->force_finalize(lane_idx) ? 1 : 0;
+  }
+
+  // principal variation for one lane (root -> most-visited child chain); returns PV length <= max_len
+  int v11_gumbel_cpp_pv(void *s, int lane_idx, int max_len, int32_t *out_states, int32_t *out_actions) {
+    auto *search = static_cast<V11Search *>(s);
+    if (lane_idx < 0 || lane_idx >= (int) search->lanes.size() || max_len <= 0)
+      return 0;
+    const auto &lane = search->lanes[lane_idx];
+    if (lane.chosen < 0)
+      return 0;
+    ChessInterface &g = search->game(lane_idx);
+    int len = 0;
+    out_states[len] = 0;
+    out_actions[len] = lane.chosen;
+    len++;
+    int state = lane.child[lane.root_offset + lane.chosen];
+    while (len < max_len && state >= 0 && lane.expanded[state] && g.state_result(state) == v11_gumbel_cpp::ONGOING) {
+      int offset = g.actions_offset(state), n = g.num_actions(state);
+      int best_a = -1, best_visits = 0;
+      float best_prior = -1.0f;
+      for (int a = 0; a < n; a++) {
+        int c = lane.child[offset + a];
+        if (c < 0)
+          continue;
+        int v = lane.visits[c];
+        float pr = lane.prior[offset + a];
+        if (v > best_visits || (v == best_visits && v > 0 && pr > best_prior)) {
+          best_visits = v;
+          best_prior = pr;
+          best_a = a;
+        }
+      }
+      if (best_a < 0)
+        break;
+      out_states[len] = state;
+      out_actions[len] = best_a;
+      len++;
+      state = lane.child[offset + best_a];
+    }
+    return len;
   }
 
   // per lane: flags of every legal root move (bit 0 capture, 1 promotion, 2 check); out: n rows of MAXM

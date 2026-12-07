@@ -1,4 +1,5 @@
 venv/
+.venv/
 lib/
 build/
 runs/
@@ -7,3 +8,9 @@ runs/
 .vscode/
 .claude/
 data/
+*.env
+.env
+LICHESS.env
+tools/lichess/config.runtime.yml
+tools/lichess/lichess-bot/
+tools/lichess/pgns/

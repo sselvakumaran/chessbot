@@ -10,7 +10,11 @@
 
 struct GameManager {
   std::vector<ChessInterface> games;
-  GameManager(int n, int sim_cap) : games(n, ChessInterface(sim_cap)) {}
+  GameManager(int n, int sim_cap) {
+    games.reserve(n);
+    for (int i = 0; i < n; i++)
+      games.emplace_back(sim_cap);
+  }
 
   int size() const { return (int) games.size(); }
 

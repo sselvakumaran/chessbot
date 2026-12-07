@@ -45,7 +45,7 @@ $(UNITY): FORCE
 
 $(LIB): $(UNITY) $(ENGINE) $(MODULES)
 	mkdir -p $(LIB_DIR)
-	$(CXX) $(CXXFLAGS) -I src $(UNITY) -o $@
+	$(CXX) $(CXXFLAGS) -I src $(UNITY) -o $@.tmp && mv -f $@.tmp $@
 
 clean:
 	rm -rf $(LIB_DIR)/libchess.dylib $(LIB_DIR)/libchess.so $(BUILD_DIR)

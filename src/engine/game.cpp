@@ -28,11 +28,16 @@ template <class T>
 struct Arena {
   std::vector<T> buffer;
   int offset = 0;
-  
-  Arena(int capacity) : buffer(capacity) {}
+
+  Arena(size_t capacity) : buffer(capacity) {}
 
   int alloc(int k = 1) {
-    assert(offset + k <= (int) buffer.size());
+    size_t need = (size_t) offset + (size_t) k;
+    assert(need <= (size_t) INT32_MAX);
+    if (need > buffer.size()) {
+      size_t next = std::max(need, std::max<size_t>(buffer.size() * 2, 1024));
+      buffer.resize(next);
+    }
     int i = offset;
     offset += k;
     return i;
@@ -67,9 +72,9 @@ struct Action {
 
 class ChessInterface {
 public:
-  ChessInterface(int sim_cap = 64) : 
-    states_(sim_cap + 1), 
-    actions_((sim_cap + 1) * MAX_MOVES_CAPACITY) 
+  ChessInterface(int sim_cap = 64) :
+    states_(std::min<size_t>((size_t) sim_cap + 1, 65536)),
+    actions_(std::min<size_t>(((size_t) sim_cap + 1) * MAX_MOVES_CAPACITY, (size_t) 65536 * 64))
   {
     reset();
   }
@@ -117,21 +122,23 @@ public:
   }
 
   int get_child_idx(int action_idx) {
-    Action& a = actions_[action_idx];
-    if (a.child_offset >= 0)
-      return a.child_offset;
-    Board board = states_[a.parent_offset].board;
-    make_move(board, a.move);
+    if (actions_[action_idx].child_offset >= 0)
+      return actions_[action_idx].child_offset;
+    int parent_offset = actions_[action_idx].parent_offset;
+    Move move = actions_[action_idx].move;
+    Board board = states_[parent_offset].board;
+    make_move(board, move);
     uint8_t halfmove_clock = reset_halfmove_clock(
-      states_[a.parent_offset].board, a.move
-    ) ? 0 : states_[a.parent_offset].halfmove_clock + 1;
-    a.child_offset = add_state_node(
+      states_[parent_offset].board, move
+    ) ? 0 : states_[parent_offset].halfmove_clock + 1;
+    int child = add_state_node(
       board,
-      a.parent_offset,
+      parent_offset,
       halfmove_clock,
-      repetition_count_simulated(board.hash, a.parent_offset)
+      repetition_count_simulated(board.hash, parent_offset)
     );
-    return a.child_offset;
+    actions_[action_idx].child_offset = child;
+    return child;
   }
 
   int num_actions(int s) { return states_[s].num_actions; }

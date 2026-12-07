@@ -24,6 +24,15 @@ lib.v11_gumbel_cpp_results.argtypes = [P, P, I32, P, P, P, P]
 lib.v11_gumbel_cpp_root_flags.argtypes = [P, P, I32, P]
 lib.v11_gumbel_cpp_clear_cache.argtypes = [P]
 lib.v11_gumbel_cpp_stats.argtypes = [P, P]
+if hasattr(lib, "v11_gumbel_cpp_root_top2"):
+  lib.v11_gumbel_cpp_root_top2.restype = I32
+  lib.v11_gumbel_cpp_root_top2.argtypes = [P, I32, P, P]
+if hasattr(lib, "v11_gumbel_cpp_finalize"):
+  lib.v11_gumbel_cpp_finalize.restype = I32
+  lib.v11_gumbel_cpp_finalize.argtypes = [P, I32]
+if hasattr(lib, "v11_gumbel_cpp_pv"):
+  lib.v11_gumbel_cpp_pv.restype = I32
+  lib.v11_gumbel_cpp_pv.argtypes = [P, I32, I32, P, P]
 
 class GumbelSearch:
   def __init__(
@@ -38,9 +47,9 @@ class GumbelSearch:
     forcing: bool = False,
     forcing_cap: int = 32,
     max_pending: int = 1, # leaves in flight per lane
-    vl_mode: int = 0, # 0 one per root candidate, 1 virtual loss, 2 virtual visit at mean - virtual_loss
+    vl_mode: int = 0, # 0 one per root candidate, 1 virtual loss, 2 mean - vl, 3 visit-independent in-flight Q penalty
     virtual_loss: float = 1.0,
-    sync_phases: bool = False, # vl_mode 1 / 2: drain before each halving step
+    sync_phases: bool = False, # vl_mode 1 / 2 / 3: drain before each halving step
     forcing_append: bool = False, # forcing moves on top of the top m (at most m / 2 extra) instead of in its slots
     root_value_policy: bool = False # root value = improved-policy-weighted completed Q instead of the visit mean
   ):
@@ -62,6 +71,8 @@ class GumbelSearch:
     self._req_lanes = np.zeros(self.B * self.max_pending, np.int32)
     self._req_states = np.zeros(self.B * self.max_pending, np.int32)
     self._finished = np.zeros(self.B, np.int32)
+    self._top2_i32 = np.zeros(6, np.int32)
+    self._top2_f64 = np.zeros(3, np.float64)
 
   @property
   def batch(self) -> GameBatch:
@@ -109,8 +120,11 @@ class GumbelSearch:
     lanes, states = _i32(lanes), _i32(states)
     if priors.shape[1] > MAX_MOVES_CAPACITY:
       raise ValueError(f"priors width {priors.shape[1]} exceeds MAX_MOVES_CAPACITY ({MAX_MOVES_CAPACITY})")
-    rows = np.zeros((len(lanes), MAX_MOVES_CAPACITY), np.float32)
-    rows[:, :priors.shape[1]] = priors
+    if priors.shape[1] == MAX_MOVES_CAPACITY and priors.dtype == np.float32 and priors.flags.c_contiguous:
+      rows = priors
+    else:
+      rows = np.zeros((len(lanes), MAX_MOVES_CAPACITY), np.float32)
+      rows[:, :priors.shape[1]] = priors
     values = np.ascontiguousarray(values, np.float32)
     lib.v11_gumbel_cpp_cache_evals(
       self._search, _ptr(lanes), _ptr(states), len(lanes), _ptr(rows), _ptr(values)
@@ -133,6 +147,33 @@ class GumbelSearch:
       self._search, _ptr(lanes), n, _ptr(chosen), _ptr(root_value), _ptr(policy), _ptr(nodes)
     )
     return chosen, policy, root_value, nodes
+
+  def root_top2(self, lane: int = 0):
+    """Return (a1, a2, n1, n2, q1, q2, p1, has_mate, sim) or None if root not running."""
+    self._require_batch()
+    if not hasattr(lib, "v11_gumbel_cpp_root_top2"):
+      return None
+    ok = lib.v11_gumbel_cpp_root_top2(self._search, int(lane), _ptr(self._top2_i32), _ptr(self._top2_f64))
+    if not ok:
+      return None
+    i = self._top2_i32
+    f = self._top2_f64
+    return (int(i[0]), int(i[1]), int(i[2]), int(i[3]), float(f[0]), float(f[1]), float(f[2]), bool(i[4]), int(i[5]))
+
+  def finalize(self, lane: int = 0) -> bool:
+    self._require_batch()
+    if not hasattr(lib, "v11_gumbel_cpp_finalize"):
+      return False
+    return bool(lib.v11_gumbel_cpp_finalize(self._search, int(lane)))
+
+  def pv(self, lane: int = 0, max_len: int = 12):
+    self._require_batch()
+    if not hasattr(lib, "v11_gumbel_cpp_pv"):
+      return np.zeros(0, np.int32), np.zeros(0, np.int32)
+    states = np.zeros(max_len, np.int32)
+    actions = np.zeros(max_len, np.int32)
+    n = lib.v11_gumbel_cpp_pv(self._search, int(lane), int(max_len), _ptr(states), _ptr(actions))
+    return states[:n], actions[:n]
 
   def root_flags(self, lanes):
     self._require_batch()
